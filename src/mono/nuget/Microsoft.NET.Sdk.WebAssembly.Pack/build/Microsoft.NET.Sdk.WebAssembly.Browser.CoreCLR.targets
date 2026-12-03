@@ -60,6 +60,7 @@ Copyright (c) .NET Foundation. All rights reserved.
       <!-- Casing must match the SDK's _ReadyToRunOutputPath ($(IntermediateOutputPath)R2R); a lowercase 'r2r'
            stages nothing on case-sensitive filesystems. -->
       <_WasmPublishR2RDir Condition="'$(_WasmPublishR2RDir)' == ''">$([MSBuild]::NormalizeDirectory('$(IntermediateOutputPath)', 'R2R'))</_WasmPublishR2RDir>
+      <_WasmAuxiliaryR2ROutputsFile>$(_WasmPublishR2RDir)browser-r2r-auxiliary.outputs</_WasmAuxiliaryR2ROutputsFile>
       <_WasmPublishPrebuiltR2RDirectory>$(_WasmPublishR2RDir)</_WasmPublishPrebuiltR2RDirectory>
       <_WasmBuildPrebuiltR2RDirectory Condition="'$(_WasmCoreClrUnderPublish)' == 'true'">$(_WasmPublishR2RDir)</_WasmBuildPrebuiltR2RDirectory>
     </PropertyGroup>
@@ -298,8 +299,18 @@ Copyright (c) .NET Foundation. All rights reserved.
                        Condition="Exists('$(_WasmReadyToRunStateFile)')">
       <Output TaskParameter="Lines" PropertyName="_WasmPreviousReadyToRunStateHash" />
     </ReadLinesFromFile>
+    <ReadLinesFromFile File="$(_WasmAuxiliaryR2ROutputsFile)"
+                       Condition="Exists('$(_WasmAuxiliaryR2ROutputsFile)')">
+      <Output TaskParameter="Lines" ItemName="_WasmPreviousAuxiliaryR2R" />
+    </ReadLinesFromFile>
+    <ItemGroup>
+      <_WasmMissingAuxiliaryR2R Include="@(_WasmPreviousAuxiliaryR2R)"
+                               Condition="!Exists('%(Identity)')" />
+    </ItemGroup>
     <PropertyGroup>
       <_WasmReadyToRunStateChanged Condition="'$(_WasmPreviousReadyToRunStateHash)' != '$(_WasmReadyToRunStateHash)'">true</_WasmReadyToRunStateChanged>
+      <!-- The SDK only models the primary image as an output of _CreateR2RImages. -->
+      <_WasmReadyToRunStateChanged Condition="'@(_WasmMissingAuxiliaryR2R)' != ''">true</_WasmReadyToRunStateChanged>
     </PropertyGroup>
     <!-- Output timestamps can be newer than a newly written state file. Delete every batch output on a
          state change so _CreateR2RImages cannot retain a mixture of full and partial images. -->
@@ -338,6 +349,14 @@ Copyright (c) .NET Foundation. All rights reserved.
       <!-- Keep what crossgen2 actually emitted, not the task's publish plan: every compiled image, plus in
            composite mode a <name>.wasm component stub beside the owner for each composite input. -->
       <_WasmEmittedPerAppR2R Include="@(_ReadyToRunCompileList->'%(OutputR2RImage)')" />
+      <_WasmPrimaryR2RImage Include="@(_ReadyToRunCompileList->'%(OutputR2RImage)')">
+        <AuxiliaryImage>$([System.IO.Path]::ChangeExtension('%(OutputR2RImage)', '.1.wasm'))</AuxiliaryImage>
+      </_WasmPrimaryR2RImage>
+      <_WasmAuxiliaryR2R Include="%(_WasmPrimaryR2RImage.AuxiliaryImage)"
+                         Condition="Exists('%(_WasmPrimaryR2RImage.AuxiliaryImage)')">
+        <Owner>%(_WasmPrimaryR2RImage.FileName).wasm</Owner>
+      </_WasmAuxiliaryR2R>
+      <_WasmEmittedPerAppR2R Include="@(_WasmAuxiliaryR2R)" />
       <_WasmEmittedPerAppR2R Include="@(_ReadyToRunCompositeBuildInput->'$(_WasmPublishR2RDir)%(FileName).wasm');@(_ReadyToRunCompositeUnrootedBuildInput->'$(_WasmPublishR2RDir)%(FileName).wasm')"
                              Condition="'$(PublishReadyToRunComposite)' == 'true'" />
       <!-- Both extensions: ConvertDll probes PrebuiltR2RDirectory for .dll before .wasm (a stock SDK names the
@@ -349,6 +368,13 @@ Copyright (c) .NET Foundation. All rights reserved.
                            Exclude="@(_WasmEmittedPerAppR2R->'%(FullPath)')" />
     </ItemGroup>
     <Delete Files="@(_WasmStalePerAppR2R)" />
+    <WriteLinesToFile File="$(_WasmAuxiliaryR2ROutputsFile)"
+                      Lines="@(_WasmAuxiliaryR2R->'%(FullPath)')"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
+    <ItemGroup>
+      <FileWrites Include="@(_WasmAuxiliaryR2R);$(_WasmAuxiliaryR2ROutputsFile)" />
+    </ItemGroup>
   </Target>
 
   <Import Project="Microsoft.NET.Sdk.WebAssembly.Browser.Precompressed.targets" />

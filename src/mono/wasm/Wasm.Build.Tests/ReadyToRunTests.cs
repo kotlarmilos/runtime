@@ -1,9 +1,11 @@
 // Licensed to the .NET Foundation under one or more agreements.
 // The .NET Foundation licenses this file to you under the MIT license.
 
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text.RegularExpressions;
 using System.Threading.Tasks;
 using Microsoft.NET.Sdk.WebAssembly;
@@ -317,6 +319,93 @@ namespace Wasm.Build.Tests
             PublishR2RClosure(info, config, extraArgs: "", label: "full-restored");
             long restoredFullBytes = SumR2RTableBytes(r2rDir);
             Assert.Equal(fullBytes, restoredFullBytes);
+        }
+
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        [TestCategory("no-workload")]
+        public async Task PublishAuxiliaryModulesRunsAllPages(bool composite)
+        {
+            Configuration config = Configuration.Release;
+            string profile = Path.Combine(BuildEnvironment.TestDataPath, "DotNet_Blazor_Wasm.mibc");
+            Assert.True(File.Exists(profile), $"Missing test profile '{profile}'.");
+            ProjectInfo info = CopyTestAsset(config, aot: false, TestAsset.BlazorBasicTestApp, $"r2r_auxiliary_{composite}",
+                extraProperties: $"""
+                    <PublishReadyToRun>true</PublishReadyToRun>
+                    <PublishReadyToRunComposite>{composite.ToString().ToLowerInvariant()}</PublishReadyToRunComposite>
+                    <PublishTrimmed>false</PublishTrimmed>
+                    <PublishReadyToRunCrossgen2ExtraArgs Condition="'$(WasmTestAuxiliaryModules)' == 'true'">$(PublishReadyToRunCrossgen2ExtraArgs);--auxiliary-modules;--mibc:$(WasmTestProfile)</PublishReadyToRunCrossgen2ExtraArgs>
+                    """);
+            UpdateFile(Path.Combine("wwwroot", "index.html"), new Dictionary<string, string>
+            {
+                ["""<script src="_framework/blazor.webassembly#[.{fingerprint}].js"></script>"""] = """
+                    <script src="_framework/blazor.webassembly#[.{fingerprint}].js" autostart="false"></script>
+                    <script>Blazor.start({ configureRuntime: builder => builder.withDiagnosticTracing(true) });</script>
+                    """
+            });
+            string baseArgs = GetR2RBuildArgs(config, composite);
+            string auxiliaryArgs = $"{baseArgs} -p:WasmTestAuxiliaryModules=true -p:WasmTestProfile=\"{profile}\"";
+            BlazorPublish(info, config, new PublishOptions(UseCache: false, ExtraMSBuildArgs: auxiliaryArgs));
+
+            string frameworkDir = GetBlazorBinFrameworkDir(config, forPublish: true);
+            // Publish directories can retain older fingerprinted boot scripts.
+            string publishBootConfigPath = Path.Combine(GetObjDir(config, DefaultTargetFrameworkForBlazor), "publish.dotnet.js");
+            var assets = (AssetsData)_provider.GetBootJson(publishBootConfigPath).resources;
+            Assert.NotNull(assets.extensions);
+            var groups = assets.extensions.Where(group => group.Key.StartsWith("r2rAuxiliary:", StringComparison.Ordinal)).ToArray();
+            Assert.NotEmpty(groups);
+            List<string> expectedActivations = [];
+            foreach (var group in groups)
+            {
+                string owner = group.Key["r2rAuxiliary:".Length..];
+                Assert.Contains(assets.coreAssembly.Concat(assets.assembly), asset => asset.virtualPath == owner);
+                var resource = Assert.Single(group.Value);
+                string path = Path.Combine(Path.GetDirectoryName(frameworkDir)!, resource.Key.Replace('/', Path.DirectorySeparatorChar));
+                Assert.True(File.Exists(path), $"Missing auxiliary asset '{path}'.");
+                Assert.Equal("sha256-" + Convert.ToBase64String(SHA256.HashData(File.ReadAllBytes(path))), resource.Value);
+                expectedActivations.Add($"Activated auxiliary module '{resource.Key}'");
+            }
+
+            string r2rDir = GetObjSubDir(config, "R2R");
+            string[] sidecars = Directory.GetFiles(r2rDir, "*.1.wasm");
+            Assert.Equal(groups.Length, sidecars.Length);
+            byte[] sidecarBytes = File.ReadAllBytes(sidecars[0]);
+            BlazorPublish(info, config, new PublishOptions(UseCache: false, ExtraMSBuildArgs: auxiliaryArgs));
+            Assert.Equal(sidecarBytes, File.ReadAllBytes(sidecars[0]));
+            File.Delete(sidecars[0]);
+            BlazorPublish(info, config, new PublishOptions(UseCache: false, ExtraMSBuildArgs: auxiliaryArgs));
+            Assert.Equal(sidecarBytes, File.ReadAllBytes(sidecars[0]));
+
+            List<string> activations = [];
+            TaskCompletionSource allActivated = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            await RunForPublishWithWebServer(new BlazorRunOptions(config,
+                CheckCounter: false,
+                OnConsoleMessage: (_, message) =>
+                {
+                    if (message.Contains("Activated auxiliary module '", StringComparison.Ordinal))
+                    {
+                        activations.Add(message);
+                        if (activations.Count == expectedActivations.Count)
+                            allActivated.TrySetResult();
+                    }
+                },
+                ExecuteAfterLoaded: async (_, page) =>
+                {
+                    await allActivated.Task.WaitAsync(TimeSpan.FromMilliseconds(InteractionTimeoutMs));
+                    await InteractAllPagesAsync(page);
+                }));
+            Assert.Equal(expectedActivations.Count, activations.Count);
+            Assert.All(expectedActivations, expected => Assert.Single(activations, message => message.Contains(expected, StringComparison.Ordinal)));
+
+            BlazorPublish(info, config, new PublishOptions(UseCache: false, ExtraMSBuildArgs: baseArgs));
+            Assert.Empty(Directory.GetFiles(r2rDir, "*.1.wasm"));
+            assets = (AssetsData)_provider.GetBootJson(publishBootConfigPath).resources;
+            if (assets.extensions is not null)
+                Assert.DoesNotContain(assets.extensions.Keys, key => key.StartsWith("r2rAuxiliary:", StringComparison.Ordinal));
+            await RunForPublishWithWebServer(new BlazorRunOptions(config,
+                CheckCounter: false,
+                ExecuteAfterLoaded: (_, page) => InteractAllPagesAsync(page)));
         }
 
         private string PublishR2RClosure(ProjectInfo info, Configuration config, string extraArgs, string label)

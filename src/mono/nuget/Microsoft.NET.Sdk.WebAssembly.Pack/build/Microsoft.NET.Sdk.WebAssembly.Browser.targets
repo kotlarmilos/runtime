@@ -1145,6 +1145,29 @@ Copyright (c) .NET Foundation. All rights reserved.
       <Output TaskParameter="Assets" ItemName="_WasmCompositePublishStaticWebAsset" />
     </DefineStaticWebAssets>
 
+    <ItemGroup>
+      <_WasmAuxiliaryPublishCandidate Include="@(_WasmAuxiliaryR2R)"
+                                      ContentRoot="%(RootDir)%(Directory)"
+                                      RelativePath="_framework/%(FileName)%(Extension)"
+                                      AssetTraitValue="extension:r2rAuxiliary:%(Owner)" />
+      <_WasmAuxiliaryFingerprintPattern Include="WasmFiles" Pattern="*.wasm" Expression="#[.{fingerprint}]!" />
+    </ItemGroup>
+    <DefineStaticWebAssets Condition="'@(_WasmAuxiliaryPublishCandidate)' != ''"
+      CandidateAssets="@(_WasmAuxiliaryPublishCandidate)"
+      SourceId="$(PackageId)"
+      SourceType="Computed"
+      BasePath="$(StaticWebAssetBasePath)"
+      AssetKind="Publish"
+      AssetMode="All"
+      AssetRole="Primary"
+      AssetTraitName="WasmResource"
+      CopyToOutputDirectory="Never"
+      CopyToPublishDirectory="PreserveNewest"
+      FingerprintCandidates="$(_WasmFingerprintAssets)"
+      FingerprintPatterns="@(FingerprintPatterns);@(_WasmAuxiliaryFingerprintPattern)">
+      <Output TaskParameter="Assets" ItemName="_WasmAuxiliaryPublishStaticWebAsset" />
+    </DefineStaticWebAssets>
+
     <ItemGroup Condition="'$(_WasmInlineBootConfig)' == 'true'">
       <_WasmDotnetJsForPublish Include="@(ResolvedFileToPublish)" Condition="'%(FileName)%(Extension)' == 'dotnet.js'" />
     </ItemGroup>
@@ -1212,7 +1235,7 @@ Copyright (c) .NET Foundation. All rights reserved.
     </DefineStaticWebAssets>
 
     <DefineStaticWebAssetEndpoints
-      CandidateAssets="@(_NewWebcilPublishStaticWebAssets);@(_WasmCompositePublishStaticWebAsset)"
+      CandidateAssets="@(_NewWebcilPublishStaticWebAssets);@(_WasmCompositePublishStaticWebAsset);@(_WasmAuxiliaryPublishStaticWebAsset)"
       ExistingEndpoints="@(StaticWebAssetEndpoint)"
       ContentTypeMappings="@(StaticWebAssetContentTypeMapping)"
     >
@@ -1221,7 +1244,7 @@ Copyright (c) .NET Foundation. All rights reserved.
 
     <ItemGroup>
       <ResolvedFileToPublish Remove="@(_PublishResolvedFilesToRemove)" />
-      <StaticWebAsset Include="@(_NewWebcilPublishStaticWebAssets);@(_WasmCompositePublishStaticWebAsset)" />
+      <StaticWebAsset Include="@(_NewWebcilPublishStaticWebAssets);@(_WasmCompositePublishStaticWebAsset);@(_WasmAuxiliaryPublishStaticWebAsset)" />
       <StaticWebAssetEndpoint Include="@(_NewWebcilPublishStaticWebAssetsEndpoint)" />
 
       <!-- TODO: Probably doesn't do anything as of now, original https://github.com/dotnet/aspnetcore/pull/34798 -->

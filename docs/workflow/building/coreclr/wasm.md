@@ -6,6 +6,7 @@ This guide provides instructions for building, running, and debugging CoreCLR on
 
 - [Prerequisites](#prerequisites)
 - [Building CoreCLR for WebAssembly](#building-coreclr-for-webassembly)
+- [ReadyToRun auxiliary modules](#readytorun-auxiliary-modules)
 - [Testing the Runtime](#testing-the-runtime)
 - [Debugging](#debugging)
   - [Chrome DevTools with DWARF Support](#chrome-devtools-with-dwarf-support)
@@ -35,6 +36,23 @@ This command will:
 - Build the required libraries
 
 **Note:** The first build may take longer as it downloads and sets up the Emscripten toolchain.
+
+## ReadyToRun auxiliary modules
+
+CoreCLR browser applications can split cold ReadyToRun method bodies into auxiliary WebAssembly modules by passing a MIBC profile and `--auxiliary-modules` to crossgen2 during publish:
+
+```xml
+<PropertyGroup>
+  <PublishReadyToRun>true</PublishReadyToRun>
+  <PublishReadyToRunCrossgen2ExtraArgs>$(PublishReadyToRunCrossgen2ExtraArgs);--auxiliary-modules;--mibc:/absolute/path/profile.mibc</PublishReadyToRunCrossgen2ExtraArgs>
+</PropertyGroup>
+```
+
+The publish pipeline fingerprints each emitted `.1.wasm` sidecar and records its URL and integrity hash in the boot manifest under `resources.extensions["r2rAuxiliary:<primary virtualPath>"]`. This applies to both per-assembly and composite ReadyToRun images. Incremental publishing preserves current sidecars, rebuilds missing sidecars, and removes stale ones.
+
+The loader downloads auxiliary modules after runtime initialization without blocking startup. Each module reuses its primary module's imports and calls its `ActivateModule` export to install the cold method bodies. Until activation, those methods remain available through the interpreter. Auxiliary modules do not contain a WebCIL payload.
+
+When passing `--mibc` through extra arguments, use a different profile filename or clean the publish intermediates after changing the profile contents. The raw argument path is not tracked as an MSBuild file input.
 
 ## Testing the Runtime
 

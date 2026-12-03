@@ -10,7 +10,7 @@ import { locateFile, makeURLAbsoluteWithApplicationBase } from "./bootstrap";
 import { fetchLike, responseLike } from "./polyfills";
 import { loaderConfig } from "./config";
 import { loaderCallbacks } from "./callbacks";
-import type { AppSettings } from "./types";
+import type { AppSettings, ResourceList } from "./types";
 import { storeAppSettingsBytes } from "../appsettings";
 
 let throttlingPCS: PromiseCompletionSource<void> | undefined;
@@ -21,6 +21,35 @@ let loadBootResourceCallback: LoadBootResourceCallback | undefined = undefined;
 const loadedLazyAssemblies = new Set<string>();
 let mainWasmAsset: WasmAsset | null = null;
 const allDownloadsQueuedPCS = createPromiseCompletionSource<void>();
+let auxiliaryModulesStarted = false;
+const auxiliaryModules: { resources: ResourceList, imports: WebAssembly.Imports }[] = [];
+
+export function startAuxiliaryModules(): void {
+    auxiliaryModulesStarted = true;
+    for (const module of auxiliaryModules.splice(0)) {
+        for (const [name, hash] of Object.entries(module.resources)) {
+            const asset: AssetEntryInternal = {
+                name,
+                hash,
+                resolvedUrl: makeURLAbsoluteWithApplicationBase(name),
+                behavior: "webcil",
+            };
+            totalAssetsToDownload++;
+            void fetchAuxiliaryModule(asset, module.imports).catch(err => {
+                dotnetLogger.error(`Failed to activate auxiliary module '${name}':`, err);
+                dotnetApi.exit(1, err);
+            });
+        }
+    }
+}
+
+async function fetchAuxiliaryModule(asset: AssetEntryInternal, imports: WebAssembly.Imports): Promise<void> {
+    try {
+        await dotnetBrowserHostExports.instantiateAuxiliaryModule(loadResource(asset), imports, asset.name);
+    } finally {
+        onDownloadedAsset(asset);
+    }
+}
 
 export function resolveAllDownloadsQueued(): void {
     allDownloadsQueuedPCS.resolve();
@@ -165,24 +194,30 @@ export async function fetchAssembly(asset: AssemblyAsset): Promise<void> {
     }
 
     const isWebcilInWasm = assetInternal.virtualPath?.endsWith(".wasm") ?? false;
+    const auxiliaryResources = loaderConfig.resources?.extensions?.[`r2rAuxiliary:${assetInternal.virtualPath}`];
     normalizeVirtualPath(assetInternal);
 
     if (isWebcilInWasm) {
-        await fetchWebcil(assetInternal);
+        await fetchWebcil(assetInternal, auxiliaryResources);
     } else {
         await fetchDll(assetInternal);
     }
 }
 
-async function fetchWebcil(assetInternal: AssetEntryInternal): Promise<void> {
+async function fetchWebcil(assetInternal: AssetEntryInternal, auxiliaryResources?: ResourceList): Promise<void> {
     try {
         assetInternal.behavior = "webcil";
 
         const webcilPromise = loadResource(assetInternal);
 
         const memory = await wasmMemoryPromiseController.promise;
-        const instancePromise = dotnetBrowserHostExports.instantiateWebcilModule(webcilPromise, memory, assetInternal.virtualPath!, assetInternal.tableSize, assetInternal.payloadSize);
-        await instancePromise;
+        const imports = await dotnetBrowserHostExports.instantiateWebcilModule(webcilPromise, memory, assetInternal.virtualPath!, assetInternal.tableSize, assetInternal.payloadSize);
+        if (auxiliaryResources) {
+            auxiliaryModules.push({ resources: auxiliaryResources, imports });
+            if (auxiliaryModulesStarted) {
+                startAuxiliaryModules();
+            }
+        }
     } finally {
         onDownloadedAsset(assetInternal);
     }

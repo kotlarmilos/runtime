@@ -13,7 +13,7 @@ import { initPolyfillsLoader } from "./polyfills";
 import { validateEngineFeatures } from "./bootstrap";
 import { loaderCallbacks } from "./callbacks";
 import { getAppSettingsAssets } from "../appsettings";
-import { fetchAppSettings } from "./assets";
+import { fetchAppSettings, startAuxiliaryModules } from "./assets";
 
 const runMainPromiseController = createPromiseCompletionSource<number>();
 
@@ -54,6 +54,7 @@ export async function createRuntime(downloadOnly: boolean, httpCacheOnly: boolea
             const modulesAfterRuntimeReadyPromises: [JsAsset, Promise<any>][] = normalizeCollection(resources.modulesAfterRuntimeReady).map((a) => [a, loadJSModule(a)]);
             // modulesAfterConfigLoaded were loaded during download() — call onRuntimeReady for them too.
             await Promise.all([...modulesAfterConfigLoadedCache, ...modulesAfterRuntimeReadyPromises].map(callLibraryInitializerOnRuntimeReady));
+            startAuxiliaryModules();
             return;
         }
 
@@ -187,6 +188,7 @@ export async function createRuntime(downloadOnly: boolean, httpCacheOnly: boolea
         await loaderCallbacks.dotnetReady?.();
 
         await Promise.all([...modulesAfterConfigLoadedPromises, ...modulesAfterRuntimeReadyPromises].map(callLibraryInitializerOnRuntimeReady));
+        startAuxiliaryModules();
 
     } catch (err) {
         downloadDeferred?.reject(err);

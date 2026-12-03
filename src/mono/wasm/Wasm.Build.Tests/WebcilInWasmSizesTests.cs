@@ -28,6 +28,27 @@ namespace Wasm.Build.Tests;
 public class WebcilInWasmSizesTests
 {
     [Fact]
+    public void AttachWebcilSizes_AuxiliaryModuleHasNoPayload()
+    {
+        using var directory = new TempDirectory();
+        string path = Path.Combine(directory.Path, "App.r2r.1.wasm");
+        File.WriteAllBytes(path, [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+        var candidate = new TaskItem(path);
+        candidate.SetMetadata("AssetTraitName", "WasmResource");
+        candidate.SetMetadata("AssetTraitValue", "extension:r2rAuxiliary:App.r2r.wasm");
+        var task = new AttachWebcilSizes
+        {
+            BuildEngine = new TestBuildEngine(),
+            Candidates = [candidate],
+        };
+
+        Assert.True(task.Execute());
+        Assert.Same(candidate, Assert.Single(task.CandidatesWithSizes));
+        Assert.Empty(candidate.GetMetadata("PayloadSize"));
+        Assert.Empty(candidate.GetMetadata("TableSize"));
+    }
+
+    [Fact]
     public void NonR2R_ReadsPayloadSize_WithZeroTableSize()
     {
         byte[] wasm = BuildWebcilInWasm(payloadSize: 0x1234, tableSize: null);

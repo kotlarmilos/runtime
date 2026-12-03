@@ -58,14 +58,15 @@ public class AttachWebcilSizes : Task
         return !Log.HasLoggedErrors;
     }
 
-    // A webcil-in-wasm assembly is a ".wasm" resource that is not the native runtime wasm
-    // (dotnet.native.wasm), which is identified by its "WasmResource"/"native" asset trait.
+    // The native runtime and auxiliary code modules have no Webcil payload.
     private static bool IsWebcilInWasm(ITaskItem candidate)
     {
         if (!string.Equals(candidate.GetMetadata("Extension"), ".wasm", StringComparison.OrdinalIgnoreCase))
             return false;
 
+        string traitValue = candidate.GetMetadata("AssetTraitValue");
         return !(string.Equals(candidate.GetMetadata("AssetTraitName"), "WasmResource", StringComparison.OrdinalIgnoreCase)
-                 && string.Equals(candidate.GetMetadata("AssetTraitValue"), "native", StringComparison.OrdinalIgnoreCase));
+                 && (string.Equals(traitValue, "native", StringComparison.OrdinalIgnoreCase)
+                     || traitValue.StartsWith("extension:r2rAuxiliary:", StringComparison.Ordinal)));
     }
 }

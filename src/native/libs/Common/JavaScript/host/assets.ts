@@ -49,7 +49,7 @@ export function registerDllBytes(bytes: Uint8Array, virtualPath: string, shortNa
     }
 }
 
-export async function instantiateWebcilModule(webcilPromise: Promise<Response>, memory: WebAssembly.Memory, virtualPath: string, tableSize?: number, payloadSize?: number): Promise<void> {
+export async function instantiateWebcilModule(webcilPromise: Promise<Response>, memory: WebAssembly.Memory, virtualPath: string, tableSize?: number, payloadSize?: number): Promise<WebAssembly.Imports> {
     // Boot-config sizes let us reserve the payload and table ranges before streaming instantiation.
     // Assets without a tableSize are IL-only images.
     if (typeof payloadSize !== "number" || payloadSize === 0) {
@@ -72,6 +72,7 @@ export async function instantiateWebcilModule(webcilPromise: Promise<Response>, 
             instance = (await WebAssembly.instantiate(data, imports)).instance;
         }
         finishWebcilInstance(instance, payloadPtr, payloadSize, tableEntries, virtualPath);
+        return imports;
     } catch (err) {
         // Instantiation failed after the payload buffer was allocated; free it to avoid leaking
         // unmanaged memory. (A grown R2R table cannot be shrunk back, but a failed R2R instantiate is fatal.)
@@ -80,6 +81,21 @@ export async function instantiateWebcilModule(webcilPromise: Promise<Response>, 
         }
         throw err;
     }
+}
+
+export async function instantiateAuxiliaryModule(responsePromise: Promise<Response>, imports: WebAssembly.Imports, name: string): Promise<void> {
+    const response = await checkWebcilResponse(responsePromise, name);
+    const streamingOk = hasInstantiateStreaming && typeof globalThis.Response === "function" && response instanceof globalThis.Response &&
+        response.headers.get("Content-Type") === "application/wasm";
+    const { instance } = streamingOk
+        ? await WebAssembly.instantiateStreaming(response, imports)
+        : await WebAssembly.instantiate(await response.arrayBuffer(), imports);
+    const activateModule = instance.exports.ActivateModule;
+    if (typeof activateModule !== "function") {
+        throw new Error(`Auxiliary module '${name}' does not export ActivateModule.`);
+    }
+    activateModule();
+    _ems_.dotnetLogger.debug(`Activated auxiliary module '${name}'`);
 }
 
 async function checkWebcilResponse(webcilPromise: Promise<Response>, virtualPath: string): Promise<Response> {
