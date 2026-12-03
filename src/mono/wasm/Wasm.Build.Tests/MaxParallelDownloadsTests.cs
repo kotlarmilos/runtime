@@ -45,5 +45,43 @@ public class MaxParallelDownloadsTests : WasmTemplateTestsBase
                 Assert.True(activeDownloads <= int.Parse(maxParallelDownloads), $"Active downloads exceeded the limit: {activeDownloads} > {maxParallelDownloads}");
             }
         }
+
+    }
+
+    [Theory]
+    [InlineData("success")]
+    [InlineData("stalled")]
+    [InlineData("missing")]
+    [InlineData("integrity")]
+    [TestCategory("coreclr")]
+    [TestCategory("no-workload")]
+    public async Task WebcilReleasesSlotBeforeNativeMemory(string mode)
+    {
+        Configuration config = Configuration.Release;
+        ProjectInfo info = CopyTestAsset(config, aot: false, TestAsset.WasmBasicTestApp, "WebcilDownloadSlots",
+            extraProperties: """
+                <PublishReadyToRun>true</PublishReadyToRun>
+                <PublishReadyToRunComposite>false</PublishReadyToRunComposite>
+                <PublishTrimmed>false</PublishTrimmed>
+                <WasmPreloadAssets>false</WasmPreloadAssets>
+                """);
+        PublishProject(info, config, new PublishOptions(ExtraMSBuildArgs: $"{GetR2RBuildArgs(config)} -p:WasmEnableIntegrityCheck=true"));
+        bool expectSuccess = mode is "success" or "stalled";
+        RunResult result = await RunForPublishWithWebServer(new BrowserRunOptions(
+            config,
+            TestScenario: "WebcilDownloadSlots",
+            BrowserQueryString: new NameValueCollection { { "mode", mode } },
+            DetectRuntimeFailures: expectSuccess,
+            ExpectedExitCode: expectSuccess ? 0 : 1
+        ));
+
+        Assert.Contains(result.TestOutput, message => message.StartsWith("R2R downloads before native memory: ", StringComparison.Ordinal));
+        Assert.Equal(mode is "stalled", result.TestOutput.Contains("Stalled Webcil retained its download slot"));
+        Assert.Equal(mode is "integrity", result.TestOutput.Contains("Injected invalid Webcil integrity"));
+        if (mode is "missing")
+            Assert.Contains(result.ConsoleOutput, message => message.Contains("Missing Webcil test module", StringComparison.Ordinal));
+        if (mode is "integrity")
+            Assert.Contains(result.ConsoleOutput, message => message.Contains("Failed to fetch", StringComparison.Ordinal));
+        Assert.DoesNotContain(result.ConsoleOutput, message => message.Contains("Asset is not in progress in finishThrottling", StringComparison.Ordinal));
     }
 }

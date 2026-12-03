@@ -205,10 +205,18 @@ export async function fetchAssembly(asset: AssemblyAsset): Promise<void> {
 }
 
 async function fetchWebcil(assetInternal: AssetEntryInternal, auxiliaryResources?: ResourceList): Promise<void> {
+    let webcilPromise: Promise<Response> | undefined;
     try {
         assetInternal.behavior = "webcil";
 
-        const webcilPromise = loadResource(assetInternal);
+        webcilPromise = bufferWebcilModule(loadResource(assetInternal), assetInternal.virtualPath!, assetInternal.resolvedUrl!);
+        const releaseSlot = () => {
+            if (assetInternal.inprogress) {
+                finishThrottling(assetInternal);
+            }
+        };
+        // A slot remains occupied until buffering has consumed the response body.
+        webcilPromise.then(releaseSlot, releaseSlot);
 
         const memory = await wasmMemoryPromiseController.promise;
         const imports = await dotnetBrowserHostExports.instantiateWebcilModule(webcilPromise, memory, assetInternal.virtualPath!, assetInternal.tableSize, assetInternal.payloadSize, assetInternal.isBundle);
@@ -219,8 +227,24 @@ async function fetchWebcil(assetInternal: AssetEntryInternal, auxiliaryResources
             }
         }
     } finally {
+        // If memory initialization fails first, keep the slot until the body has finished.
+        if (webcilPromise) {
+            await webcilPromise.then(() => undefined, () => undefined);
+        }
         onDownloadedAsset(assetInternal);
     }
+}
+
+async function bufferWebcilModule(responsePromise: Promise<Response>, virtualPath: string, url: string): Promise<Response> {
+    const response = await responsePromise;
+    if (!response || response.ok === false) {
+        throw new Error(`Failed to load Webcil module '${virtualPath}'. HTTP status: ${response?.status} ${response?.statusText}`);
+    }
+    const buffer = await response.arrayBuffer();
+    return responseLike(url, buffer, {
+        status: 200,
+        headers: { "Content-Type": "application/wasm" },
+    });
 }
 
 async function fetchDll(assetInternal: AssetEntryInternal): Promise<void> {

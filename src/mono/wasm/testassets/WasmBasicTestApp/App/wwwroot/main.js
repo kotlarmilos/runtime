@@ -316,6 +316,74 @@ switch (testCase) {
         };
         dotnet.withConfig({ maxParallelDownloads: maxParallelDownloads });
         break;
+    case "WebcilDownloadSlots": {
+        const mode = params.get("mode");
+        const originalFetch = globalThis.fetch.bind(globalThis);
+        let releaseNative;
+        const nativeGate = new Promise(resolve => releaseNative = resolve);
+        let r2rFetches = 0;
+        dotnet.withConfig({ maxParallelDownloads: 2, enableDownloadRetry: false }).withConfigLoaded(config => {
+            const r2rAssets = [...(config.resources.coreAssembly ?? []), ...(config.resources.assembly ?? [])]
+                .filter(asset => asset.tableSize > 0);
+            const r2rNames = new Set(r2rAssets.map(asset => new URL(asset.resolvedUrl ?? asset.name, location.href).pathname.split("/").pop()));
+            if (r2rNames.size < 2) {
+                throw new Error("Expected at least two R2R Webcil assets");
+            }
+            if (mode === "integrity") {
+                r2rAssets[0].hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+            }
+            const integrityTarget = new URL(r2rAssets[0].resolvedUrl ?? r2rAssets[0].name, location.href).pathname.split("/").pop();
+            const nativeName = new URL(config.resources.wasmNative[0].resolvedUrl ?? config.resources.wasmNative[0].name, location.href).pathname.split("/").pop();
+            globalThis.fetch = async (input, options) => {
+                const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+                const name = url.pathname.split("/").pop();
+                if (r2rNames.has(name)) {
+                    const index = ++r2rFetches;
+                    if (index === 2) {
+                        releaseNative();
+                    }
+                    if (index === 1 && mode === "missing") {
+                        return new Response(null, { status: 404, statusText: "Missing Webcil test module" });
+                    }
+                    if (mode === "integrity" && name === integrityTarget) {
+                        if (options?.integrity !== r2rAssets[0].hash) {
+                            throw new Error(`Webcil integrity was not applied: ${options?.integrity}`);
+                        }
+                        testOutput("Injected invalid Webcil integrity");
+                    }
+                    const response = await originalFetch(input, options);
+                    if (mode === "stalled" && index === 1) {
+                        const bytes = await response.arrayBuffer();
+                        const body = new ReadableStream({
+                            start(controller) {
+                                setTimeout(() => {
+                                    if (r2rFetches !== 1) {
+                                        controller.error(new Error("A download slot was released while its body was stalled"));
+                                        return;
+                                    }
+                                    testOutput("Stalled Webcil retained its download slot");
+                                    controller.enqueue(new Uint8Array(bytes));
+                                    controller.close();
+                                }, 300);
+                            }
+                        });
+                        return new Response(body, { status: response.status, headers: response.headers });
+                    }
+                    return response;
+                }
+                const response = await originalFetch(input, options);
+                if (name === nativeName) {
+                    await Promise.race([
+                        nativeGate,
+                        new Promise((_, reject) => setTimeout(() => reject(new Error("Webcil downloads did not advance before native memory was ready")), 20000))
+                    ]);
+                    testOutput(`R2R downloads before native memory: ${r2rFetches}`);
+                }
+                return response;
+            };
+        });
+        break;
+    }
     case "AllocateLargeHeapThenInterop":
         dotnet.withEnvironmentVariable("MONO_LOG_LEVEL", "debug")
         dotnet.withEnvironmentVariable("MONO_LOG_MASK", "gc")
@@ -546,6 +614,7 @@ try {
             exit(0);
             break;
         case "MaxParallelDownloads":
+        case "WebcilDownloadSlots":
             exit(0);
             break;
         case "AllocateLargeHeapThenInterop":
