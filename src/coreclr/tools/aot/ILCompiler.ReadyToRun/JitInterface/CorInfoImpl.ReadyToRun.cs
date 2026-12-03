@@ -730,7 +730,7 @@ namespace Internal.JitInterface
         partial void DetermineIfCompilationShouldBeRetried(ref CompilationResult result)
         {
             if (!_isCompilationProbe &&
-                (_ilBodiesNeeded == null) &&
+                (_ilBodiesNeeded == null) && !_pgoTokenMissing &&
                 _compilation.NodeFactory.OptimizationFlags.DeterminismStress > 0)
             {
                 HashCode hashCode = default(HashCode);
@@ -764,7 +764,7 @@ namespace Internal.JitInterface
             }
 
             // If any il bodies need to be recomputed, force recompilation
-            if ((_ilBodiesNeeded != null) ||
+            if ((_ilBodiesNeeded != null) || _pgoTokenMissing ||
                 (!_isCompilationProbe && (InfiniteCompileStress.Enabled || result == CompilationResult.CompilationRetryRequested)))
             {
                 if (!_isCompilationProbe)
@@ -1427,6 +1427,18 @@ namespace Internal.JitInterface
                     id = ReadyToRunHelper.WasmProfSamplepoint;
                     break;
 
+                case CorInfoHelpFunc.CORINFO_HELP_VALUEPROFILE64:
+                    id = ReadyToRunHelper.ValueProfile64;
+                    break;
+
+                case CorInfoHelpFunc.CORINFO_HELP_CLASSPROFILE64:
+                    id = ReadyToRunHelper.ClassProfile64;
+                    break;
+
+                case CorInfoHelpFunc.CORINFO_HELP_DELEGATEPROFILE64:
+                    id = ReadyToRunHelper.DelegateProfile64;
+                    break;
+
                 case CorInfoHelpFunc.CORINFO_HELP_GETCURRENTMANAGEDTHREADID:
                     id = ReadyToRunHelper.GetCurrentManagedThreadId;
                     break;
@@ -1506,6 +1518,31 @@ namespace Internal.JitInterface
             pResult = CreateConstLookupToSymbol(entrypoint);
         }
 
+        private bool CanReferenceDelegateProfileTarget(MethodDesc method)
+        {
+            return method is EcmaMethod && !method.Signature.IsStatic && !method.IsAbstract &&
+                !method.OwningType.IsValueType && !method.OwningType.HasInstantiation &&
+                !method.HasInstantiation && !method.IsPInvoke && !method.IsUnmanagedCallersOnly &&
+                !MethodSignatureIsUnstable(method.Signature, out _) &&
+                !_compilation.NodeFactory.Resolver.GetModuleTokenForMethod(method, allowDynamicallyCreatedReference: false, throwIfNotFound: false).IsNull;
+        }
+
+        private void getFunctionFixedEntryPoint(CORINFO_METHOD_STRUCT_* ftn, bool isUnsafeFunctionPointer, ref CORINFO_CONST_LOOKUP pResult)
+        {
+            if (!_compilation.NodeFactory.Target.IsWasm || isUnsafeFunctionPointer)
+                throw new NotImplementedException(nameof(getFunctionFixedEntryPoint));
+
+            MethodDesc method = HandleToObject(ftn);
+            Debug.Assert(CanReferenceDelegateProfileTarget(method));
+            ModuleToken token = _compilation.NodeFactory.Resolver.GetModuleTokenForMethod(
+                method, allowDynamicallyCreatedReference: false, throwIfNotFound: true);
+
+            // A delegate holds the target's portable entrypoint, not a delayed-call stub.
+            pResult = CreateConstLookupToSymbol(_compilation.NodeFactory.MethodEntrypoint(
+                new MethodWithToken(method, token, constrainedType: null, unboxing: false, genericContextObject: null),
+                isInstantiatingStub: false, isPrecodeImportRequired: true, isJumpableImportRequired: false));
+        }
+
         private CORINFO_METHOD_STRUCT_* GetDelegateCtor(CORINFO_METHOD_STRUCT_* methHnd, CORINFO_CLASS_STRUCT_* clsHnd, CORINFO_METHOD_STRUCT_* targetMethodHnd, ref DelegateCtorArgs pCtorData)
         {
             // Only Wasm calls this; other targets use the dynamically composed delegate constructor helpers.
@@ -1583,6 +1620,37 @@ namespace Internal.JitInterface
 
                 return HandleToModuleToken(ref pResolvedToken, out strippedInstantiation);
             }
+        }
+
+        /// <summary>
+        /// Computes the <see cref="MethodWithToken"/> for the target of a call, used for both its entrypoint and
+        /// its generic context lookup. When a constrained call was resolved at compile time to a method body in
+        /// the version bubble, the import names that method by its own token and omits the constrained type: the
+        /// runtime cannot resolve the call differently, and decoding the constraint would load the exact
+        /// constrained type (and its instantiation arguments) for no benefit.
+        /// </summary>
+        /// <remarks>
+        /// Async variants are named by their primary method's token; the signature carries the async flag.
+        /// Instantiating stubs (e.g. <c>constrained. ldftn</c> on a generic value type) are fine as well: the
+        /// method is exact rather than canonical, so the signature encodes its exact owning type.
+        /// </remarks>
+        private MethodWithToken ComputeCallTargetMethodWithToken(MethodDesc method, ref CORINFO_RESOLVED_TOKEN pResolvedToken, TypeDesc constrainedType, bool resolvedConstraint, bool unboxing)
+        {
+            // Resolving an instance constraint never yields an unboxing stub or an abstract method; keep
+            // the general encoding for them in case that changes.
+            if (constrainedType != null && resolvedConstraint && !unboxing
+                && (method.IsPrimaryMethodDesc() || method.IsAsyncVariant())
+                && !method.IsAbstract
+                && _compilation.NodeFactory.CompilationModuleGroup.VersionsWithMethodBody(method))
+            {
+                ModuleToken methodToken = _compilation.NodeFactory.Resolver.GetModuleTokenForMethod(method, allowDynamicallyCreatedReference: false, throwIfNotFound: false);
+                if (!methodToken.IsNull)
+                {
+                    return new MethodWithToken(method, methodToken, constrainedType: null, unboxing: false, genericContextObject: null);
+                }
+            }
+
+            return ComputeMethodWithToken(method, ref pResolvedToken, constrainedType, unboxing);
         }
 
         private ModuleToken HandleToModuleToken(ref CORINFO_RESOLVED_TOKEN pResolvedToken, out bool strippedInstantiation)
@@ -2107,7 +2175,8 @@ namespace Internal.JitInterface
             out TypeDesc exactType,
             out MethodDesc callerMethod,
             out EcmaModule callerModule,
-            out bool useInstantiatingStub)
+            out bool useInstantiatingStub,
+            out bool resolvedConstraint)
         {
 #if DEBUG
             // In debug, write some bogus data to the struct to ensure we have filled everything
@@ -2174,7 +2243,7 @@ namespace Internal.JitInterface
 
             constrainedType = (pConstrainedResolvedToken != null ? HandleToObject(pConstrainedResolvedToken->hClass) : null);
 
-            bool resolvedConstraint = false;
+            resolvedConstraint = false;
             bool forceUseRuntimeLookup = false;
 
             MethodDesc methodAfterConstraintResolution = originalMethod;
@@ -2674,6 +2743,7 @@ namespace Internal.JitInterface
             MethodDesc callerMethod;
             EcmaModule callerModule;
             bool useInstantiatingStub;
+            bool resolvedConstraint;
             ceeInfoGetCallInfo(
                 ref resolvedToken,
                 pConstrainedResolvedToken,
@@ -2687,7 +2757,8 @@ namespace Internal.JitInterface
                 out exactType,
                 out callerMethod,
                 out callerModule,
-                out useInstantiatingStub);
+                out useInstantiatingStub,
+                out resolvedConstraint);
 
             if (callerMethod.HasInstantiation || callerMethod.OwningType.HasInstantiation)
             {
@@ -2827,8 +2898,8 @@ namespace Internal.JitInterface
                             // Preserve each target's first import-time activation token separately:
                             // surviving call sites may carry different tokens after JIT transformations.
                             // See #DeferredWasmCallFinalization and #DeferredWasmCallRewriting.
-                            MethodWithToken targetMethodWithToken = ComputeMethodWithToken(
-                                nonUnboxingMethod, ref resolvedToken, constrainedType, unboxing: false);
+                            MethodWithToken targetMethodWithToken = ComputeCallTargetMethodWithToken(
+                                nonUnboxingMethod, ref resolvedToken, constrainedType, resolvedConstraint, unboxing: false);
                             ISymbolNode fallback = _compilation.NodeFactory.MethodEntrypoint(
                                 targetMethodWithToken, isInstantiatingStub: false,
                                 isPrecodeImportRequired: false, isJumpableImportRequired: false);
@@ -2845,7 +2916,7 @@ namespace Internal.JitInterface
                             // READYTORUN: FUTURE: Direct calls if possible
                             pResult->codePointerOrStubLookup.constLookup = CreateConstLookupToSymbol(
                                 _compilation.NodeFactory.MethodEntrypoint(
-                                    ComputeMethodWithToken(nonUnboxingMethod, ref resolvedToken, constrainedType, unboxing: isUnboxingStub),
+                                    ComputeCallTargetMethodWithToken(nonUnboxingMethod, ref resolvedToken, constrainedType, resolvedConstraint, unboxing: isUnboxingStub),
                                     isInstantiatingStub: useInstantiatingStub,
                                     isPrecodeImportRequired: (flags & CORINFO_CALLINFO_FLAGS.CORINFO_CALLINFO_LDFTN) != 0,
                                     isJumpableImportRequired: false));
@@ -2899,7 +2970,7 @@ namespace Internal.JitInterface
                     {
                         pResult->instParamLookup = CreateConstLookupToSymbol(_compilation.SymbolNodeFactory.CreateReadyToRunHelper(
                             ReadyToRunHelperId.MethodDictionary,
-                            ComputeMethodWithToken(targetMethod, ref resolvedToken, constrainedType: constrainedType, unboxing: false)));
+                            ComputeCallTargetMethodWithToken(targetMethod, ref resolvedToken, constrainedType, resolvedConstraint, unboxing: false)));
                     }
                     else
                     {
@@ -2908,7 +2979,7 @@ namespace Internal.JitInterface
                         {
                             instParamLookup = _compilation.SymbolNodeFactory.CreateReadyToRunHelper(
                                 ReadyToRunHelperId.DeclaringTypeHandle,
-                                ComputeMethodWithToken(targetMethod, ref resolvedToken, constrainedType, unboxing: false));
+                                ComputeCallTargetMethodWithToken(targetMethod, ref resolvedToken, constrainedType, resolvedConstraint, unboxing: false));
                         }
                         else
                         {
@@ -3481,9 +3552,28 @@ namespace Internal.JitInterface
         { throw new NotImplementedException("expandRawHandleIntrinsic"); }
 
         private byte[] _bbCounts;
+        private bool _pgoTokenMissing;
+        private readonly List<(MethodDesc Method, PgoInstrumentationSchemaTableNode.Entry Schema, byte[] Cell, ISymbolNode Import)> _pgoCells = new();
+
+        private ISymbolNode FindPgoCell(void* address)
+        {
+            foreach (var entry in _pgoCells)
+            {
+                if (address == (void*)GetPin(entry.Cell))
+                    return entry.Import;
+            }
+
+            return null;
+        }
 
         partial void findKnownBBCountBlock(ref BlockType blockType, void* location, ref int offset)
         {
+            if (FindPgoCell(location) is not null)
+            {
+                offset = 0;
+                blockType = BlockType.BBCounts;
+                return;
+            }
             if (_bbCounts != null)
             {
                 fixed (byte* pBBCountData = _bbCounts)
@@ -3609,6 +3699,45 @@ namespace Internal.JitInterface
             CORJIT_FLAGS flags = default(CORJIT_FLAGS);
             getJitFlags(ref flags, 0);
             *pInstrumentationData = null;
+
+            if (_compilation.NodeFactory.PgoInstrumentationSchemas is not null && countSchemaItems != 0)
+            {
+                MethodDesc target = HandleToObject(ftnHnd).GetCanonMethodTarget(CanonicalFormKind.Specific);
+                if (target.GetTypicalMethodDefinition() is not EcmaMethod definition ||
+                    definition.IsPInvoke || definition.IsInternalCall || definition.IsRuntimeImplemented ||
+                    definition.Module.MetadataReader.GetMethodDefinition(definition.Handle).RelativeVirtualAddress == 0)
+                    return HRESULT.E_NOTIMPL;
+
+                Span<PgoInstrumentationSchema> schema = new(pSchema, checked((int)countSchemaItems));
+                PgoInstrumentationSchemaTableNode.Layout(schema, _compilation.NodeFactory.Target.PointerSize);
+                PgoInstrumentationSchemaTableNode table = _compilation.NodeFactory.PgoInstrumentationSchemas;
+                PgoInstrumentationSchemaTableNode.Entry schemaEntry = table.Add(schema);
+                foreach (var existing in _pgoCells)
+                {
+                    if (existing.Method == target && existing.Schema == schemaEntry)
+                    {
+                        AddPrecodeFixup(existing.Import);
+                        *pInstrumentationData = (byte*)GetPin(existing.Cell);
+                        return HRESULT.S_OK;
+                    }
+                }
+
+                ModuleToken token = _compilation.NodeFactory.Resolver.GetModuleTokenForMethod(
+                    target, allowDynamicallyCreatedReference: true, throwIfNotFound: false);
+                if (token.IsNull)
+                {
+                    _compilation.RequestPgoInstrumentationToken(target);
+                    _pgoTokenMissing = true;
+                    return HRESULT.E_NOTIMPL;
+                }
+                MethodWithToken method = new(target, token, null, false, null);
+                ISymbolNode import = table.GetImport(_compilation.NodeFactory, method, schemaEntry);
+                byte[] cell = new byte[_compilation.NodeFactory.Target.PointerSize];
+                _pgoCells.Add((target, schemaEntry, cell, import));
+                AddPrecodeFixup(import);
+                *pInstrumentationData = (byte*)GetPin(cell);
+                return HRESULT.S_OK;
+            }
 
             if (flags.IsSet(CorJitFlag.CORJIT_FLAG_IL_STUB))
             {
