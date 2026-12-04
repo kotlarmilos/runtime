@@ -505,7 +505,7 @@ namespace ILCompiler.ObjectWriter
 
             if (_emitPayloadOnly)
             {
-                if (MethodCount != 2 || webcilPayloadSegment.MemoryAlignment > WebcilSectionAlignment)
+                if (MethodCount != 0 || webcilPayloadSegment.MemoryAlignment > WebcilSectionAlignment)
                 {
                     throw new InvalidOperationException("A bundled Webcil component must not contain native code or require alignment greater than 16 bytes.");
                 }
